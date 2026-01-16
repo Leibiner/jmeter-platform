@@ -145,9 +145,13 @@ pip install fastapi uvicorn python-multipart httpx
 ```text
 /opt/jmeter-platform/
 ├── main.py                 # 后端核心：负责 MIME 修复、隔离逻辑、InfluxDB 查询
-├── dist/                   # 前端静态目录
-│   ├── index.html          # Apple 极简白 UI
-│   └── assets/             # 本地化库文件
+├── index.html              # Apple 极简白 UI
+├── assets/                 # 本地化库文件
+│   ├── axios.min.js
+│   ├── index.full.min.js   # Element Plus
+│   ├── index.min.css       # Element Plus
+│   ├── ui-design-tokens.css
+│   └── vue.global.prod.js
 ├── repository/             # 【物理仓库】原始 JMX/CSV 存储位置
 │   └── [项目名]/            # 按项目分类
 └── results/                # 【逻辑实例】
@@ -168,24 +172,27 @@ pip install fastapi uvicorn python-multipart httpx
 1.  **MIME 类型强制修复**：通过 `mimetypes.add_type` 解决内网环境下 `.js` 被识别为 `text/html` 导致的加载失败。
 2.  **三级目录隔离**：在 `start` 接口中使用 `results/project/script/taskid` 构造路径，解决结果混乱问题。
 3.  **智能快照机制**：使用 `shutil.copy` 备份 JMX，使用 `os.symlink` 引用 CSV。
-4.  **异步非阻塞**：使用 `asyncio.to_thread` 封装 `subprocess.wait()`，确保压测收尾时前端 API 不崩溃。
+4.  **异步非阻塞**：使用 `subprocess.Popen` 启动 JMeter 进程，将进程对象保存到 `state.proc`，并使用 `asyncio.to_thread` 封装 `proc.wait()`，确保压测收尾时前端 API 不崩溃。
 5.  **实时指标查询**：
     ```sql
     SELECT last(count), last(avg) FROM "jmeter" WHERE "application" = 'TASK_ID' AND "transaction" = 'all'
     ```
+6.  **进程状态管理**：在 `status` 接口中检查 `state.proc.poll()` 状态，确保压测状态的正确管理。
 
 ***
 
 ## 六、 前端交互设计规范 (`index.html`)
 
 1.  **引导态 (Empty State)**：用户未选脚本时，中央显示引导图标。
-2.  **Finder 高亮**：左侧树状菜单选中后显示 Apple Blue 高亮块。
+2.  **Finder 高亮**：左侧树状菜单选中后显示 Apple Blue 高亮块，添加了文件夹和文件图标。
 3.  **固定看板**：
-    *   **Throughput (TPS)**: 每秒吞吐。
-    *   **Avg Latency**: 平均响应。
-    *   **Error Rate**: 错误率。
-    *   **Duration**: 后端基于 `now() - start_ts` 实时计算的时长。
+    *   **Throughput (TPS)**: 每秒吞吐，支持动效。
+    *   **Avg Latency**: 平均响应，支持动效。
+    *   **Error Rate**: 错误率，支持动效。
+    *   **Duration**: 后端基于 `now() - start_ts` 实时计算的时长，支持动效。
 4.  **macOS 控制台**：纯白底色，高度固定，自动追踪末尾日志。
+5.  **粘性标签栏**：在滚动时始终保持可见，方便切换标签页。
+6.  **资源库显示**：调整了关联项目资源库与线程组的间距，添加了下载图标。
 
 ***
 
@@ -222,7 +229,3 @@ pip install fastapi uvicorn python-multipart httpx
 3.  **数据库检查**：若磁贴不跳，执行 `docker logs jmeter-influxdb` 检查写入权限。
 
 ***
-
-**文档结语：**
-本平台目前已完成 **第一阶段：监控与治理自动化**。
-**后续规划：** 动态并发控制（Scale）、AI 日志诊断（AI Agent）、结果 IM 推送（Webhook）。
