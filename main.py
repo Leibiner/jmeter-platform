@@ -110,6 +110,28 @@ class JMXProcessor:
         node.attrib.update({"guiclass": gn, "testclass": tn})
         tree.write(path, encoding="utf-8", xml_declaration=True, pretty_print=True)
 
+async def fetch_metrics(task_id: str):
+    """【修复】补全数据抓取函数"""
+    q = f"SELECT last(count) as cnt, last(avg) as rt FROM \"jmeter\" WHERE \"application\" = '{task_id}' AND \"transaction\" = 'all'"
+    m = {"tps": "0.0", "rt": "0", "err": "0.00", "duration": "00:00:00"}
+    if state.start_ts > 0:
+        ref = state.end_ts if state.active_id is None else time.time()
+        m["duration"] = time.strftime('%H:%M:%S', time.gmtime(int(ref - state.start_ts)))
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(INFLUX_URL, params={'db': 'jmeter', 'q': q}, timeout=0.8)
+            data = resp.json()
+            if 'series' in data['results'][0]:
+                v = dict(zip(data['results'][0]['series'][0]['columns'], data['results'][0]['series'][0]['values'][0]))
+                m.update({"tps": round(v.get("cnt", 0)/5, 1), "rt": int(v.get("rt", 0))})
+    except: pass
+    return m
+
+async def task_wrapper(task_id, sandbox):
+    cmd = ["jmeter", "-n", "-t", "test.jmx", "-l", "res.jtl", "-j", "jmeter.log", f"-Jtask_id={task_id}", "-e", "-o", "report"]
+    await asyncio.to_thread(run_jmeter_sync, cmd, sandbox)
+    state.last_final_metrics = await fetch_metrics(task_id)
+    state.active_id, state.end_ts = None, time.time()
 
 # --- 核心接口 ---
 
@@ -128,22 +150,8 @@ async def save_config(project: str, script: str, group_idx: int, config: Dict):
 async def get_status():
     if state.active_id and state.proc and state.proc.poll() is not None:
         state.active_id, state.end_ts = None, time.time()
-
-    q_id = state.active_id
-    m = {"tps": "0.0", "rt": "0", "err": "0.00", "duration": "00:00:00"}
-    if state.start_ts > 0:
-        ref = state.end_ts if not state.active_id else time.time()
-        m["duration"] = time.strftime('%H:%M:%S', time.gmtime(int(ref - state.start_ts)))
-        if q_id:
-            try:
-                async with httpx.AsyncClient() as client:
-                    q = f"SELECT last(count) as cnt, last(avg) as rt FROM \"jmeter\" WHERE \"application\" = '{q_id}' AND \"transaction\" = 'all'"
-                    resp = await client.get(INFLUX_URL, params={'db': 'jmeter', 'q': q}, timeout=0.5)
-                    v = dict(zip(resp.json()['results'][0]['series'][0]['columns'],
-                                 resp.json()['results'][0]['series'][0]['values'][0]))
-                    m.update({"tps": round(v.get("cnt", 0) / 5, 1), "rt": int(v.get("rt", 0))})
-            except:
-                pass
+    
+    m = await fetch_metrics(state.active_id) if state.active_id else state.last_final_metrics
     return {"is_running": state.active_id is not None, "metrics": m, "ip": HOST_IP, "id": state.active_id}
 
 
@@ -173,19 +181,17 @@ async def start(project: str, script: str, bg: BackgroundTasks):
 @app.get("/api/projects")
 async def list_projs():
     folders = sorted(os.listdir(REPO_DIR), key=lambda x: os.path.getmtime(os.path.join(REPO_DIR, x)), reverse=True)
-    return [{"name": f, "scripts": sorted([s for s in os.listdir(os.path.join(REPO_DIR, f)) if s.endswith(".jmx")])} for
-            f in folders if os.path.isdir(os.path.join(REPO_DIR, f))]
+    return [{"name": f, "scripts": sorted([s for s in os.listdir(os.path.join(REPO_DIR, f)) if s.endswith(".jmx")])} for f in folders if 
+os.path.isdir(os.path.join(REPO_DIR, f))]
 
 
 @app.get("/api/project/files")
 async def get_files(project: str):
     p = os.path.join(REPO_DIR, project)
     if not os.path.exists(p): return []
-    return [{
-        "name": f, "size": f"{os.path.getsize(os.path.join(p, f)) / 1024:.1f}KB",
-        "time": time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(os.path.join(p, f)))),
-        "type": "JMX" if f.endswith(".jmx") else "DATA"
-    } for f in os.listdir(p) if os.path.isfile(os.path.join(p, f))]
+    return [{"name": f, "size": f"{os.path.getsize(os.path.join(p, f))/1024:.1f}KB", "time": time.strftime('%Y-%m-%d %H:%M',
+time.localtime(os.path.getmtime(os.path.join(p, f)))), "type": "JMX" if f.endswith(".jmx") else "DATA"} for f in os.listdir(p) if
+os.path.isfile(os.path.join(p, f))]
 
 
 @app.get("/api/logs")
@@ -207,7 +213,7 @@ async def get_history(project: str, script: str, page: int = 1):
     for tid in dirs[(page - 1) * 10: page * 10]:
         tp = os.path.join(p, tid)
         files = [{"name": f, "url": f"/reports/{project}/{slug}/{tid}/{f}"} for f in os.listdir(tp) if
-                 os.path.isfile(os.path.join(tp, f)) and not f.endswith((".jtl", ".log"))]
+                 os.path.isfile(os.path.join(tp, f)) and f not in ["res.jtl"]]
         res.append({"id": tid, "time": time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(os.path.getmtime(tp))),
                     "url": f"/reports/{project}/{slug}/{tid}/report/index.html",
                     "jmx_url": f"/reports/{project}/{slug}/{tid}/test.jmx",
@@ -221,11 +227,17 @@ async def download(project: str, script: str):
 
 
 @app.post("/api/upload")
-async def upload(name: str = Query(...), files: List[UploadFile] = File(...)):
-    target = os.path.join(REPO_DIR, name)
+async def upload(name: str = Query(...), files: List[UploadFile] = File(None)):
+    if not name or not name.strip():
+        raise HTTPException(400, "项目名称不能为空")
+    target = os.path.join(REPO_DIR, name.strip())
     os.makedirs(target, exist_ok=True)
+    if not files:
+        raise HTTPException(400, "请至少选择一个文件")
     for f in files:
-        with open(os.path.join(target, f.filename), "wb") as b: b.write(await f.read())
+        with open(os.path.join(target, f.filename), "wb") as b:
+            content = await f.read()
+            b.write(content)
     os.utime(target, None)
     return {"status": "ok"}
 

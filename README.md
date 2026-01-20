@@ -122,21 +122,71 @@ docker exec -it jmeter-influxdb influx -execute "CREATE DATABASE jmeter"
 
 ### 2. 后端环境准备 (Python)
 
+创建 `requirements.txt`：
+
+```txt
+fastapi>=0.104.0
+uvicorn>=0.24.0
+python-multipart>=0.0.6
+httpx>=0.25.0
+lxml>=4.9.0
+```
+
+执行安装命令：
+
 ```bash
 cd /opt/jmeter-platform
 python3 -m venv venv
 source venv/bin/activate
-pip install fastapi uvicorn python-multipart httpx
+pip install -r requirements.txt
+```
+
+### 2.1 启动后端服务
+
+```bash
+# 开发模式启动
+python main.py
+
+# 或使用 uvicorn
+uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+# 生产模式启动
+nohup uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4 > app.log 2>&1 &
 ```
 
 ### 3. 前端资源本地化 (Assets)
 
 由于内网限制，必须确保 `/opt/jmeter-platform/dist/assets` 线下存放以下文件：
 
-*   `vue.global.prod.js`
-*   `index.full.min.js` (Element Plus)
-*   `index.min.css` (Element Plus)
-*   `axios.min.js`
+*   `vue.global.prod.js` - [下载地址](https://unpkg.com/vue@3.3.4/dist/vue.global.prod.js)
+*   `index.full.min.js` (Element Plus) - [下载地址](https://unpkg.com/element-plus/dist/index.full.min.js)
+*   `index.min.css` (Element Plus) - [下载地址](https://unpkg.com/element-plus/dist/index.min.css)
+*   `axios.min.js` - [下载地址](https://unpkg.com/axios/dist/axios.min.js)
+
+**一键下载脚本**：
+
+```bash
+cd /opt/jmeter-platform/dist/assets
+wget https://unpkg.com/vue@3.3.4/dist/vue.global.prod.js
+wget https://unpkg.com/element-plus/dist/index.full.min.js
+wget https://unpkg.com/element-plus/dist/index.min.css
+wget https://unpkg.com/axios/dist/axios.min.js
+```
+
+创建 `ui-design-tokens.css`：
+
+```css
+:root {
+    --accent: #007AFF;
+    --bg: #F5F5F7;
+    --apple-gray: #FBFBFC;
+    --border: rgba(0, 0, 0, 0.06);
+    --apple-black: #1D1D1F;
+    --success: #34C759;
+    --warning: #FF9500;
+    --danger: #FF3B30;
+}
+```
 
 ***
 
@@ -169,15 +219,46 @@ pip install fastapi uvicorn python-multipart httpx
 
 ## 五、 后端核心实现逻辑说明 (`main.py`)
 
+### 1. 核心类与工具函数
+
+**GlobalState 类**：
+- 维护全局任务状态（active_id, proc, sandbox, start_ts, end_ts）
+- 独占锁机制：同一时间只允许一个压测任务运行
+- 保存最后一次压测的最终指标（last_final_metrics）
+
+**JMXProcessor 类**：
+- `_set_prop()`: 精准属性覆盖，先删除旧节点再添加新节点
+- `read_all()`: 解析 JMX 文件，提取所有线程组配置（支持标准线程组和并发线程组）
+- `write_one()`: 根据配置写入单个线程组，支持切换线程组类型
+
+### 2. 关键技术实现
+
 1.  **MIME 类型强制修复**：通过 `mimetypes.add_type` 解决内网环境下 `.js` 被识别为 `text/html` 导致的加载失败。
 2.  **三级目录隔离**：在 `start` 接口中使用 `results/project/script/taskid` 构造路径，解决结果混乱问题。
-3.  **智能快照机制**：使用 `shutil.copy` 备份 JMX，使用 `os.symlink` 引用 CSV。
+3.  **智能快照机制**：使用 `shutil.copy` 备份 JMX，使用 `os.symlink` 引用 CSV（避免数据文件冗余）。
 4.  **异步非阻塞**：使用 `subprocess.Popen` 启动 JMeter 进程，将进程对象保存到 `state.proc`，并使用 `asyncio.to_thread` 封装 `proc.wait()`，确保压测收尾时前端 API 不崩溃。
 5.  **实时指标查询**：
     ```sql
-    SELECT last(count), last(avg) FROM "jmeter" WHERE "application" = 'TASK_ID' AND "transaction" = 'all'
+    SELECT last(count) as cnt, last(avg) as rt FROM "jmeter" WHERE "application" = 'TASK_ID' AND "transaction" = 'all'
     ```
 6.  **进程状态管理**：在 `status` 接口中检查 `state.proc.poll()` 状态，确保压测状态的正确管理。
+
+### 3. API 接口说明
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/projects` | 获取所有项目及脚本列表 |
+| GET | `/api/project/files` | 获取指定项目的所有文件（含文件大小、修改时间） |
+| POST | `/api/upload` | 上传文件到指定项目（支持 JMX、CSV、TXT、DAT、PROPERTIES） |
+| GET | `/api/download` | 下载指定项目的文件 |
+| GET | `/api/config` | 获取 JMX 脚本的所有线程组配置 |
+| POST | `/api/config/save` | 保存单个线程组配置到 JMX 文件 |
+| GET | `/api/status` | 获取当前压测状态及实时指标 |
+| POST | `/api/start` | 启动压测任务（生成 TaskID，创建隔离目录） |
+| POST | `/api/stop` | 停止当前压测任务 |
+| GET | `/api/logs` | 获取当前压测任务的日志（最近 100 行） |
+| GET | `/api/history` | 获取指定脚本的历史执行记录（分页） |
+| GET | `/reports/{path}` | 静态文件服务：访问 HTML 报告及其他结果文件 |
 
 ***
 
@@ -222,10 +303,122 @@ pip install fastapi uvicorn python-multipart httpx
 
 ***
 
-## 八、 维护说明
+## 八、 配置说明
 
-1.  **重启服务**：`ps -ef | grep python | xargs kill -9 && python main.py`。
-2.  **清理磁盘**：由于采用了软链接，数据文件不冗余。主要占用来自 `.jtl`。建议每月清理一次 `results/` 下的历史目录。
-3.  **数据库检查**：若磁贴不跳，执行 `docker logs jmeter-influxdb` 检查写入权限。
+### 1. 环境变量与常量
+
+后端 `main.py` 中的可配置常量：
+
+```python
+# 基础路径
+BASE_DIR = "/opt/jmeter-platform"        # 项目根目录
+REPO_DIR = os.path.join(BASE_DIR, "repository")  # 资源仓库目录
+RESULTS_DIR = os.path.join(BASE_DIR, "results")  # 结果目录
+STATIC_DIR = os.path.join(BASE_DIR, "dist")      # 前端静态资源目录
+
+# InfluxDB 配置
+INFLUX_URL = "http://localhost:8086/query"  # InfluxDB 查询地址
+
+# 服务配置（修改 main.py 底部）
+host = "0.0.0.0"      # 监听地址
+port = 8000           # 监听端口
+```
+
+### 2. JMeter 系统要求
+
+- **JMeter 版本**: 5.x 或更高版本
+- **Backend Listener**: 必须在 JMX 中配置 Backend Listener
+  - `influxdbUrl`: `http://[IP]:8086/write?db=jmeter`
+  - `application`: `${__P(task_id,default)}`
+
+### 3. 浏览器兼容性
+
+推荐使用现代浏览器：
+- Chrome 90+
+- Edge 90+
+- Safari 14+
+- Firefox 88+
+
+***
+
+## 九、 维护说明
+
+1.  **重启服务**：
+    ```bash
+    ps -ef | grep python | grep main.py | awk '{print $2}' | xargs kill -9
+    cd /opt/jmeter-platform && source venv/bin/activate && python main.py
+    ```
+
+2.  **清理磁盘**：
+    由于采用了软链接，数据文件不冗余。主要占用来自 `.jtl`。建议每月清理一次 `results/` 下的历史目录。
+    ```bash
+    # 清理 30 天前的结果
+    find /opt/jmeter-platform/results -type d -mtime +30 -exec rm -rf {} \;
+    ```
+
+3.  **数据库检查**：
+    - 若磁贴不跳，执行 `docker logs jmeter-influxdb` 检查写入权限
+    - 若 Grafana 无法访问，检查容器是否正常运行：`docker ps | grep grafana`
+    - InfluxDB 连接测试：`curl -G http://localhost:8086/query --data-urlencode "q=SHOW DATABASES"`
+
+4.  **日志查看**：
+    - 后端日志：`tail -f app.log`
+    - JMeter 日志：`tail -f /opt/jmeter-platform/results/[project]/[script]/[taskid]/jmeter.log`
+
+***
+
+## 十、 常见问题 (FAQ)
+
+### Q1: 前端页面无法加载资源？
+**A**: 检查 `/opt/jmeter-platform/dist/assets` 目录下是否包含所有必需的前端资源文件，并检查文件权限。
+
+### Q2: 压测启动后没有实时指标？
+**A**: 检查以下几点：
+1. JMeter 进程是否正常运行：`ps -ef | grep jmeter`
+2. InfluxDB 是否可访问：`curl -G http://localhost:8086/query --data-urlencode "q=SHOW DATABASES"`
+3. JMX 文件中是否正确配置了 Backend Listener
+4. 查看后端日志是否有报错
+
+### Q3: HTML 报告生成失败？
+**A**: 检查 JMeter 命令是否正确执行，以及是否有足够的磁盘空间。可以手动查看 `results/[project]/[script]/[taskid]/jmeter.log` 日志。
+
+### Q4: 上传文件失败？
+**A**: 检查：
+1. 文件大小是否超出限制（FastAPI 默认限制）
+2. `/opt/jmeter-platform/repository` 目录是否具有写权限
+3. 文件名是否包含特殊字符
+
+### Q5: 多人同时使用会发生什么？
+**A**: 当前版本实现了独占锁机制，同一时间只允许一个压测任务运行。若需支持并发压测，需要修改 GlobalState 类为任务队列模式。
+
+***
+
+## 十一、 扩展开发指南
+
+### 1. 添加新的线程组类型
+在 `JMXProcessor.read_all()` 方法中添加新的 XPath 表达式，并在 `write_one()` 方法中实现对应的写入逻辑。
+
+### 2. 自定义实时指标
+修改 `fetch_metrics()` 函数中的 SQL 查询语句，添加更多 InfluxDB 字段（如 90% 线、99% 线等）。
+
+### 3. 集成 Grafana Dashboard
+在 Grafana 中创建自定义面板，通过 iframe 嵌入到前端页面，实现更丰富的可视化。
+
+### 4. 添加用户认证
+在 FastAPI 中集成 OAuth2 或 JWT，实现用户登录和权限管理。
+
+***
+
+## 十二、 技术支持与反馈
+
+- **Issues**: 请在 GitHub Issues 中提交问题或建议
+- **文档**: 本 README 包含了完整的部署和使用说明
+- **技术栈**: FastAPI + Vue3 + InfluxDB + Grafana + JMeter
+
+***
+
+## License
+
+MIT License
 
 ***

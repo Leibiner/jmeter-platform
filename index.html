@@ -204,9 +204,22 @@
         <el-dialog v-model="showUp" title="同步资源" width="460px" style="border-radius:24px" center>
             <el-form label-position="top">
                 <el-form-item label="项目分类名"><el-input v-model="upName" placeholder="项目名"></el-input></el-form-item>
-                <el-tabs v-model="upTab"><el-tab-pane label="JMX 脚本" name="jmx"><input type="file" accept=".jmx" @change="e => addFiles(e,'JMX')"></el-tab-pane><el-tab-pane label="数据文件" name="csv"><input type="file" multiple @change="e => addFiles(e,'DATA')"></el-tab-pane></el-tabs>
+                <el-tabs v-model="upTab"><el-tab-pane label="JMX 脚本" name="jmx"><input type="file" accept=".jmx" @change="e => addFiles(e,'JMX')"></el-tab-pane><el-tab-pane label="数据文件" name="csv"><input type="file" multiple accept=".csv,.txt,.dat,.properties" @change="e => addFiles(e,'DATA')"></el-tab-pane></el-tabs>
+                <div style="margin-top: 20px;">
+                    <div style="font-size:11px; font-weight:700; color:#86868B; margin-bottom:10px; text-transform:uppercase">待上传清单 UPLOAD QUEUE</div>
+                    <div v-if="!uploadQueue || uploadQueue.length === 0" style="color:#C7C7CC; font-size:13px; text-align:center; padding:20px 0">暂无文件</div>
+                    <div v-else style="max-height:120px; overflow-y:auto; border:1px solid rgba(0,0,0,0.05); border-radius:8px; padding:8px">
+                        <div v-for="(item, idx) in uploadQueue" :key="idx" style="display:flex; justify-content:space-between; align-items:center; padding:4px 8px; margin-bottom:4px; background:#F9F9F9; border-radius:4px; font-size:12px">
+                            <span>{{ item.file.name }} <small style="color:#86868B">({{ item.type }})</small></span>
+                            <el-button type="text" size="small" @click="removeFile(idx)" style="color:#FF3B30">移除</el-button>
+                        </div>
+                    </div>
+                </div>
             </el-form>
-            <template #footer><el-button type="primary" round @click="doUpload" :disabled="!upName">确认并同步</el-button></template>
+            <template #footer>
+                <el-button @click="clearUpload" type="default" round style="margin-right:10px">清空</el-button>
+                <el-button type="primary" round @click="doUpload" :disabled="!upName || !(uploadQueue && uploadQueue.length > 0)">确认并同步</el-button>
+            </template>
         </el-dialog>
     </div>
 
@@ -219,6 +232,7 @@
                 const selected = ref({ project: '', script: '' });
                 const activeTab = ref('config'); const groupConfigs = ref([]); const projFiles = ref([]);
                 const showUp = ref(false); const updatingMetrics = ref([]);
+                const upName = ref(''); const upTab = ref('jmx'); const uploadQueue = ref([]);
 
                 const metricList = [{ label: '并发吞吐量 Throughput', key: 'tps', unit: 'req/s' }, { label: '平均响应延迟 Latency', key: 'rt', unit: 'ms' }, { label: '请求错误率 Error', key: 'err', unit: '%' }, { label: '执行持续时长 Duration', key: 'duration', unit: '' }];
 
@@ -256,17 +270,33 @@
 
                 const handleNodeClick = (d, n) => { if (d.isScript) { selected.value.project = n.parent.data.label; selected.value.script = d.label; fetchHist(); loadConfigs(); loadFiles(); activeTab.value = 'config'; } };
                 const addFiles = (e, type) => Array.from(e.target.files).forEach(f => {
-                    const queue = window.queue || [];
-                    queue.push({ type, file: f });
-                    window.queue = queue;
+                    // 文件类型验证
+                    const allowedJmx = ['.jmx'];
+                    const allowedData = ['.csv', '.txt', '.dat', '.properties'];
+                    const allowedTypes = type === 'JMX' ? allowedJmx : allowedData;
+                    const fileExt = '.' + f.name.split('.').pop().toLowerCase();
+
+                    if (!allowedTypes.includes(fileExt)) {
+                        ElementPlus.ElMessage.warning(`不支持的文件类型: ${f.name}`);
+                        return;
+                    }
+
+                    uploadQueue.value.push({ type, file: f });
                 });
+                const removeFile = (idx) => { uploadQueue.value.splice(idx, 1); };
+                const clearUpload = () => { upName.value = ''; upTab.value = 'jmx'; uploadQueue.value = []; };
                 const doUpload = async () => {
-                    const fd = new FormData(); (window.queue || []).forEach(v => fd.append("files", v.file));
-                    await axios.post('/api/upload?name=' + upName.value, fd);
-                    showUp.value = false; window.queue = []; refresh();
+                    if (!uploadQueue.value || uploadQueue.value.length === 0) {
+                        ElementPlus.ElMessage.error('请先选择要上传的文件');
+                        return;
+                    }
+                    const fd = new FormData(); uploadQueue.value.forEach(v => fd.append("files", v.file));
+                    await axios.post('/api/upload?name=' + encodeURIComponent(upName.value.trim()), fd);
+                    clearUpload(); showUp.value = false; refresh();
+                    ElementPlus.ElMessage.success('资源同步成功！');
                 };
                 onMounted(() => { refresh(); setInterval(check, 2000); });
-                return { tree, status, logContent, history, selected, showUp, activeTab, handleNodeClick, metricList, fetchHist, groupConfigs, saveGroupConfig: (idx) => axios.post(`/api/config/save?project=${selected.value.project}&script=${selected.value.script}&group_idx=${idx}`, groupConfigs.value[idx]).then(() => ElementPlus.ElMessage.success("已物理同步")), downloadFile, projFiles, updatingMetrics, start: () => { axios.post(`/api/start?project=${selected.value.project}&script=${selected.value.script}`); activeTab.value = 'log'; }, stop: () => axios.post('/api/stop'), addFiles, doUpload, upName: ref(''), upTab: ref('jmx') };
+                return { tree, status, logContent, history, selected, showUp, activeTab, handleNodeClick, metricList, fetchHist, groupConfigs, saveGroupConfig: (idx) => axios.post(`/api/config/save?project=${selected.value.project}&script=${selected.value.script}&group_idx=${idx}`, groupConfigs.value[idx]).then(() => ElementPlus.ElMessage.success("已物理同步")), downloadFile, projFiles, updatingMetrics, start: () => { axios.post(`/api/start?project=${selected.value.project}&script=${selected.value.script}`); activeTab.value = 'log'; }, stop: () => axios.post('/api/stop'), addFiles, removeFile, clearUpload, doUpload, uploadQueue, upName, upTab };
             }
         }).use(ElementPlus).mount('#app');
     </script>
